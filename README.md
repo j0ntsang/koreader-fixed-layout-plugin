@@ -8,16 +8,17 @@ Makes fixed-layout ("pre-paginated") EPUBs display the way they were designed in
 
 A fixed-layout EPUB places every word and picture with CSS `position: absolute` and `transform`. InDesign exports, for example, set text at 280px and then shrink it with `scale(0.05)`. KOReader's EPUB engines, crengine and MuPDF, reflow text and ignore both properties. The result is giant clipped words, stacked images, blank pages, and far too many pages (112 instead of 36 for the test book). Kobo's own reader supports fixed layout, which is why the same file looks fine there.
 
-This problem has nothing to do with DRM. DRM-protected EPUBs can't be rendered and are refused: that means books with `META-INF/rights.xml`, or with encrypted content listed in `META-INF/encryption.xml`. Books whose `encryption.xml` only obfuscates fonts are not DRM-protected and are rendered, with fallback fonts.
+EPUBs with encrypted content can't be rendered and open reflowed: that means books with `META-INF/rights.xml`, or with encrypted content listed in `META-INF/encryption.xml`. Books whose `encryption.xml` only obfuscates fonts are rendered, with fallback fonts.
 
 ## What the plugin does
 
-When you open a fixed-layout EPUB, the plugin offers to render its pages. It lays out each page with a small fixed-layout renderer that supports absolute positioning, 2D transforms, embedded fonts, images, backgrounds and SVG-wrapped images. It then saves the pages as a CBZ (page-image) copy and opens that copy instead.
+When you open a fixed-layout EPUB, the plugin shows it as designed, without asking: installing the plugin is the choice. KOReader opens the book in a page view instead of its reflowable view, and the plugin draws each page when you turn to it, with a small fixed-layout renderer that supports absolute positioning, 2D transforms, embedded fonts, images, backgrounds and SVG-wrapped images.
 
+- **Nothing is converted ahead of time, and nothing is saved.** The book opens straight away, at the page you were on. KOReader draws the next page in advance, so turning pages stays quick.
+- **Only temporary files.** The files a page needs (its text, images and fonts) are unpacked to `koreader/cache/fixed-layout/` as they are needed, and deleted when you close the book.
 - **Original files are not changed.** Neither the EPUB nor KOReader's own code is modified.
-- The copy is stored in `koreader/cache/fixed-layout/`, not in your library. You can delete it at any time from the menu, and it is rendered again when needed.
-- The next time you open the EPUB, you can go straight to the existing copy.
-- Pages are rendered at your screen's resolution. On black-and-white devices they are saved in greyscale, which makes the files smaller.
+- Pages are drawn at your screen's resolution, so you can zoom in and text stays sharp. They are drawn in colour on colour screens and in greyscale otherwise.
+- Your reading position is kept with the book, like for any other book.
 
 ## Install
 
@@ -29,12 +30,10 @@ This version was tested with KOReader v2026.07.1. It needs the `ffi/archiver` mo
 
 ## Use
 
-- **Open the EPUB.** You'll see "Render and open", "Not now" or "Don't ask for this book".
+- **Open the EPUB.** Fixed-layout books open as designed; other EPUBs open as usual. The book KOReader reopens at startup is opened before plugins load, so it briefly appears reflowed and then switches.
 - **Menu:** go to Tools (wrench) → More tools → Fixed-layout books. From there you can:
-  - render the current book
-  - choose what happens when you open a fixed-layout EPUB: ask, open the rendered copy automatically, or do nothing
-  - delete the rendered copies
-- **File browser:** long-press an EPUB, then choose "Render fixed-layout pages".
+  - show the current book reflowed instead (remembered for that book), or as designed again
+  - turn off "Show fixed-layout EPUBs as designed" for all books
 
 ## Safety
 
@@ -55,20 +54,19 @@ This version was tested with KOReader v2026.07.1. It needs the `ffi/archiver` mo
   - output size, font size and nesting depth
 
   Peak memory, measured on a desktop with memory capped at 256 MB (the smallest Kobo): 42 MB for a 36-page picture book, and at most 76 MB for deliberately hostile files.
-- **No crash loop.** A render is marked "in progress" on disk before it starts. If KOReader is killed, for example by running out of memory, that book is never re-rendered automatically. KOReader says so instead, and the leftover files are deleted at the next start.
-- **Free space is checked first.** A full disk ends the render cleanly. Pages are written to a `.part` file, which only replaces the copy once it is complete.
-- **Safe to close the book mid-render.** If you close the book while it is rendering, the render finishes in the background and the copy is not opened.
-- **DRM is refused.** DRM-protected books are rejected. Font obfuscation, which is not DRM, is tolerated.
+- **No crash loop.** While a book is shown as designed, it is marked on disk. If KOReader is killed, for example by running out of memory, that book opens reflowed from then on, with a short notice saying why, and the leftover files are deleted at the next start.
+- **Free space is checked first.** If the disk fills up anyway, the affected picture or font is left out of the page instead of stopping the book.
+- **Encrypted books are refused.** Books with encrypted content are opened reflowed instead. Font obfuscation is tolerated.
 
 **If anything goes wrong**, you have two options:
 - In KOReader, go to Tools → More tools → Plugin management and untick "Fixed-layout books".
-- Or connect the Kobo by USB and delete `.adds/koreader/plugins/fixed-layout.koplugin`. To also free the space, delete `.adds/koreader/cache/fixed-layout`.
+- Or connect the Kobo by USB and delete `.adds/koreader/plugins/fixed-layout.koplugin`. If KOReader was closed while showing a book, you can also delete `.adds/koreader/cache/fixed-layout`.
 
 ## Limitations
 
 - Pages are images, so you can't select, search or look up text in a dictionary.
-- The table of contents is not carried over to the CBZ.
+- There is no table of contents in the page view.
+- The bottom settings bar (contrast, page crop, reflow) isn't available in the page view: those options need KOReader's PDF engine.
 - Rotation is only supported in multiples of 90°.
 - SVG image files, text in SVG, CSS borders, filters and blend modes are not drawn.
-- Rendering can't be interrupted part-way through a single page, only between pages.
 - Text is shaped glyph by glyph with basic kerning. This is fine for Latin scripts, but complex scripts such as Arabic or Indic need proper shaping, which this plugin doesn't do.

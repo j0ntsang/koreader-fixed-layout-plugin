@@ -1,6 +1,6 @@
 --[[--
-Renders the pages of a fixed-layout (pre-paginated) EPUB to bitmaps and
-writes them out as a CBZ, which KOReader displays page-for-page.
+Renders the pages of a fixed-layout (pre-paginated) EPUB to bitmaps, one
+page at a time, for fxl_document.lua to display.
 
 KOReader's EPUB engines (crengine, MuPDF) are reflow engines: they ignore
 CSS `transform` and `position: absolute`, which is how fixed-layout EPUBs
@@ -27,6 +27,8 @@ local Xml = require("fxl_xml")
 
 local Renderer = {}
 Renderer.__index = Renderer
+
+local imageDimensions -- defined with the image code below
 
 ---------------------------------------------------------------------------
 -- Zip / package helpers
@@ -194,7 +196,7 @@ function Renderer.probe(epub_path)
         info.fixed_layout = true
     end
     -- encryption.xml lists encrypted resources. Font obfuscation (EPUB spec)
-    -- is not DRM: those fonts are simply not used. Anything else is DRM.
+    -- only means those fonts are not used. Anything else is unreadable.
     info.obfuscated = {}
     local enc = entries["META-INF/encryption.xml"]
     if enc then
@@ -212,7 +214,7 @@ function Renderer.probe(epub_path)
         end
     end
     if entries["META-INF/rights.xml"] then
-        info.encrypted = true -- Adobe ADEPT / Kobo DRM
+        info.encrypted = true -- Adobe ADEPT / Kobo encryption
     end
     return info
 end
@@ -534,16 +536,18 @@ end
 -- Renderer
 ---------------------------------------------------------------------------
 
---- Open an EPUB for rendering. Its files are extracted to work_dir, which
--- must be inside cache_root (the only place this module ever writes to,
--- besides the output CBZ).
+--- Open an EPUB for rendering. Only the archive index is read here; each
+-- file is extracted to work_dir the first time a page needs it, so opening
+-- is quick and only what is actually displayed touches storage. work_dir
+-- must be inside cache_root, the only place this module ever writes to.
+-- Call close() to delete work_dir.
 function Renderer.open(epub_path, work_dir, cache_root)
     if not Renderer.isInside(work_dir, cache_root) then
         return nil, "invalid work directory"
     end
     local info = Renderer.probe(epub_path)
     if not info then return nil, "Not a valid EPUB." end
-    if info.encrypted then return nil, "This EPUB is DRM-protected." end
+    if info.encrypted then return nil, "This EPUB is encrypted." end
     if #info.spine == 0 then return nil, "This EPUB has no pages." end
     Renderer.safeRemoveTree(work_dir, cache_root)
     util.makePath(work_dir)
@@ -552,15 +556,14 @@ function Renderer.open(epub_path, work_dir, cache_root)
         dir = work_dir,
         cache_root = cache_root,
         info = info,
-        files = {},       -- zip path -> extracted file path
-        files_lower = {}, -- lowercased zip path -> extracted file path
+        entries = {},     -- zip path -> sanitized flat name inside work_dir
+        entries_lower = {}, -- lowercased zip path -> zip path
+        extracted = {},   -- zip path -> extracted file path, or false if it failed
+        page_sizes = {},
         css_text_cache = {},
         sheet_cache = {},
         faces = {},
     }, Renderer)
-    -- Extract every file ourselves (no libarchive disk writer): each zip
-    -- path is mapped to a sanitized flat name inside work_dir, so nothing
-    -- can be written elsewhere whatever the archive contains.
     local reader = Archiver.Reader:new()
     if not reader:open(epub_path) then
         self:close()
@@ -581,31 +584,18 @@ function Renderer.open(epub_path, work_dir, cache_root)
                 err = "This EPUB is too large to render safely."
                 break
             end
-            local data = reader:extractToMemory(entry.path)
-            if data then
-                local name = string.format("%05d_%s", count, safeSegment(entry.path:match("([^/]*)$")))
-                local dest = work_dir .. "/" .. name
-                local f = io.open(dest, "wb")
-                if not f then
-                    err = "Could not write to the cache folder."
-                    break
-                end
-                local ok_write = f:write(data)
-                f:close()
-                if not ok_write then
-                    err = "Not enough free storage space."
-                    break
-                end
-                self.files[entry.path] = dest
-                self.files_lower[entry.path:lower()] = dest
-            end
+            -- Each zip path maps to a sanitized flat name, so nothing can be
+            -- written outside work_dir whatever the archive contains.
+            self.entries[entry.path] = string.format("%05d_%s", count, safeSegment(entry.path:match("([^/]*)$")))
+            self.entries_lower[entry.path:lower()] = entry.path
         end
     end
-    reader:close()
     if err then
+        reader:close()
         self:close()
         return nil, err
     end
+    self.reader = reader
     self.ua_sheet = Css.newStylesheet()
     self.ua_sheet:add(UA_CSS, "")
     return self
@@ -620,15 +610,78 @@ function Renderer:close()
         if face.ftsize then face.ftsize:done() end
     end
     self.faces = {}
+    if self.reader then
+        self.reader:close()
+        self.reader = nil
+    end
     if self.dir then
         Renderer.safeRemoveTree(self.dir, self.cache_root)
+        self.dir = nil
     end
 end
 
---- Extracted file for a zip-internal path, or nil.
+--- Extracted file for a zip-internal path (extracting it now if needed), or nil.
 function Renderer:filePath(zip_path)
-    if not zip_path then return end
-    return self.files[zip_path] or self.files_lower[zip_path:lower()]
+    if not zip_path or not self.dir then return end
+    if not self.entries[zip_path] then
+        zip_path = self.entries_lower[zip_path:lower()]
+        if not zip_path then return end
+    end
+    local path = self.extracted[zip_path]
+    if path == nil then
+        path = false
+        local data = self.reader and self.reader:extractToMemory(zip_path)
+        if data then
+            local dest = self.dir .. "/" .. self.entries[zip_path]
+            local f = io.open(dest, "wb")
+            if f then
+                local ok_write = f:write(data)
+                f:close()
+                if ok_write then
+                    path = dest
+                else
+                    os.remove(dest)
+                    logger.warn("fixed-layout: could not write (storage full?)", dest)
+                end
+            end
+        else
+            logger.warn("fixed-layout: could not extract", zip_path)
+        end
+        self.extracted[zip_path] = path
+    end
+    return path or nil
+end
+
+--- Size of a page in its own units (CSS px for XHTML, pixels for images),
+-- without rendering it. Returns w, h.
+function Renderer:pageSize(index)
+    local size = self.page_sizes[index]
+    if size then return size.w, size.h end
+    local item = self.info.spine[index]
+    if item then
+        if item.media_type:find("^image/") then
+            local w, h = imageDimensions(self:filePath(item.path))
+            if w and h and w > 0 and h > 0 then size = { w = w, h = h } end
+        else
+            local src = readFile(self:filePath(item.path))
+            local ok, root = pcall(Xml.parse, src or "", true)
+            size = ok and self:pageViewport(root) or nil
+        end
+    end
+    if not size then
+        -- Like reading systems do: reuse the previous page's size.
+        if index > 1 then
+            local w, h = self:pageSize(index - 1)
+            size = { w = w, h = h }
+        else
+            size = self.info.default_viewport or { w = 600, h = 800 }
+        end
+    end
+    if not (size.w >= 1 and size.h >= 1 and size.w <= 100000 and size.h <= 100000) then
+        size = { w = 600, h = 800 }
+    end
+    self.page_sizes[index] = size
+    return size.w, size.h
 end
 
 -- Fonts -------------------------------------------------------------------
@@ -850,8 +903,8 @@ function Renderer:emit(op)
 end
 
 --- Read image dimensions from the file header, without decoding.
-local function imageDimensions(path)
-    local f = io.open(path, "rb")
+function imageDimensions(path)
+    local f = path and io.open(path, "rb")
     if not f then return end
     local head = f:read(65536) or ""
     f:close()
@@ -1799,6 +1852,7 @@ function Renderer:renderPage(index, max_w, max_h)
     self.text_styles = setmetatable({}, { __mode = "k" })
     max_w = math.max(16, math.min(max_w, LIMITS.max_out_side))
     max_h = math.max(16, math.min(max_h, LIMITS.max_out_side))
+    self.page_index = index
     local ok, bb_or_err = pcall(self._renderPage, self, item, max_w, max_h)
     for _, img in pairs(self.images) do
         if img then img:free() end
@@ -1830,9 +1884,8 @@ function Renderer:_renderPage(item, max_w, max_h)
     local src = readFile(self:filePath(item.path))
     if not src then error("missing page " .. item.path) end
     local root = Xml.parse(src, true)
-    local vp = self:pageViewport(root) or self.last_vp or self.info.default_viewport or { w = 600, h = 800 }
-    if not (vp.w >= 1 and vp.h >= 1 and vp.w <= 100000 and vp.h <= 100000) then vp = { w = 600, h = 800 } end
-    self.last_vp = vp
+    local vp_w, vp_h = self:pageSize(self.page_index)
+    local vp = { w = vp_w, h = vp_h }
     self.vp = vp
     self.sheet = self:getSheet(self.page_dir, root)
     local S = math.min(max_w / vp.w, max_h / vp.h)
@@ -1883,78 +1936,6 @@ function Renderer:_renderPage(item, max_w, max_h)
     end
     self.ops = nil
     return bb
-end
-
----------------------------------------------------------------------------
--- CBZ output
----------------------------------------------------------------------------
-
-local function xmlEscape(s)
-    return (s or ""):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
-end
-
---- Render all pages to a CBZ file.
--- opts: max_w, max_h (device px), grayscale (bool), quality (jpeg),
---       progress(i, n) -> false to abort.
--- Returns true or nil, err.
-function Renderer:writeCbz(out_path, opts)
-    local tmp_path = out_path .. ".part"
-    local writer = Archiver.Writer:new()
-    if not writer:open(tmp_path, "zip") then return nil, writer.err end
-    writer:setZipCompression("store")
-    local n = self:getPageCount()
-    local jpg_tmp = self.dir .. "/page.tmp.jpg"
-    local written = 0
-    local aborted = false
-    local failure
-    for i = 1, n do
-        if opts.progress and opts.progress(i, n) == false then
-            aborted = true
-            break
-        end
-        local bb = self:renderPage(i, opts.max_w, opts.max_h)
-        if bb then
-            local out = bb
-            if opts.grayscale then
-                out = Blitbuffer.new(bb:getWidth(), bb:getHeight(), Blitbuffer.TYPE_BB8)
-                out:blitFrom(bb)
-                bb:free()
-            end
-            local ok_jpg = out:writeToFile(jpg_tmp, "jpg", opts.quality or 90)
-            out:free()
-            local data = ok_jpg and readFile(jpg_tmp)
-            if not data or #data == 0 then
-                failure = "Could not write a page image (is the storage full?)"
-                break
-            end
-            if not writer:addFileFromMemory(string.format("%04d.jpg", i), data) then
-                failure = "Could not write the rendered book (is the storage full?)"
-                break
-            end
-            written = written + 1
-        end
-    end
-    os.remove(jpg_tmp)
-    if not aborted and not failure then
-        local info = self.info
-        writer:addFileFromMemory("ComicInfo.xml", string.format([[<?xml version="1.0" encoding="utf-8"?>
-<ComicInfo xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
-  <Title>%s</Title>
-  <Writer>%s</Writer>
-  <PageCount>%d</PageCount>
-  <Notes>Rendered from fixed-layout EPUB by the KOReader fixed-layout plugin.</Notes>
-</ComicInfo>
-]], xmlEscape(info.title), xmlEscape(info.authors), written))
-    end
-    writer:close()
-    if aborted or failure or written == 0 then
-        os.remove(tmp_path)
-        return nil, aborted and "aborted" or failure or "no page could be rendered"
-    end
-    os.remove(out_path)
-    local ok, err = os.rename(tmp_path, out_path)
-    if not ok then return nil, err end
-    return true
 end
 
 return Renderer
