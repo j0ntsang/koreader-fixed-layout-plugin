@@ -1,0 +1,8 @@
+# Books are copyrighted test material: never commit them
+*.epub
+*.kepub
+# Rendered output and partial files
+*.cbz
+*.part
+*.sdr/
+.DS_Store
