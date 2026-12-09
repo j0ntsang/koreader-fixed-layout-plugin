@@ -23,12 +23,15 @@ local logger = require("logger")
 local util = require("util")
 
 local Css = require("fxl_css")
+local Text = require("fxl_text")
 local Xml = require("fxl_xml")
 
 local Renderer = {}
 Renderer.__index = Renderer
 
-local imageDimensions -- defined with the image code below
+local imageDimensions, jpegDimensions -- defined with the image code below
+local visualOrder -- defined with the line layout code below
+local verticalMode -- defined with the box layout code below
 
 ---------------------------------------------------------------------------
 -- Zip / package helpers
@@ -50,6 +53,8 @@ Renderer.LIMITS = {
     max_out_side = 4096,               -- rendered page, device px
     max_font_px = 1024,                -- glyph size, device px
     max_depth = 256,                   -- element nesting
+    max_page_words = 20000,            -- words kept for text selection, per page
+    max_toc_entries = 2000,
 }
 local LIMITS = Renderer.LIMITS
 
@@ -135,6 +140,8 @@ local function parseOpf(opf_src, opf_path)
             table.insert(authors, util.trim(Xml.textContent(c)))
         end
         info.authors = table.concat(authors, ", ")
+        local language = Xml.find(metadata, "language")
+        info.language = language and util.trim(Xml.textContent(language)) or nil
         for _, m in ipairs(Xml.findAll(metadata, "meta")) do
             local prop = m.attr.property or m.attr.name
             local value = util.trim(m.attr.content or Xml.textContent(m))
@@ -157,6 +164,12 @@ local function parseOpf(opf_src, opf_path)
                 properties = item.attr.properties or "",
             }
         end
+    end
+    local spine_el = Xml.find(doc, "spine")
+    info.page_progression = spine_el and (spine_el.attr["page-progression-direction"] or ""):lower() or ""
+    for _, item in pairs(info.manifest) do
+        if item.properties:find("%f[%w]nav%f[^%w]") then info.nav_path = item.path end
+        if item.media_type == "application/x-dtbncx+xml" then info.ncx_path = item.path end
     end
     local fixed_items = 0
     for _, ref in ipairs(Xml.findAll(doc, "itemref")) do
@@ -501,6 +514,7 @@ local INHERITED = {
     color = true, ["letter-spacing"] = true, ["word-spacing"] = true, ["line-height"] = true,
     ["text-align"] = true, ["text-transform"] = true, ["white-space"] = true,
     ["text-indent"] = true, visibility = true,
+    direction = true, ["writing-mode"] = true, _lang = true,
 }
 
 local function expandBox(cs, prop, value)
@@ -563,6 +577,8 @@ function Renderer.open(epub_path, work_dir, cache_root)
         css_text_cache = {},
         sheet_cache = {},
         faces = {},
+        image_sizes = {}, -- zip path -> { w, h } or false
+        page_text = {},   -- page index -> text lines (see buildTextLines)
     }, Renderer)
     local reader = Archiver.Reader:new()
     if not reader:open(epub_path) then
@@ -732,17 +748,69 @@ function Renderer:getFace(path, px)
     face = {
         ftsize = ftsize,
         hash = "fixed-layout|" .. key,
+        realname = path,
         size = px,
         orig_size = px,
         ascender = ftface.ascender * y_scale,
         descender = -ftface.descender * y_scale, -- positive
         line_height = ftface.height * y_scale,
+        hb_features = { "+kern", "+liga" }, -- for HarfBuzz (fxl_text.lua)
     }
     if face.ascender + face.descender <= 0 then
         face.ascender, face.descender, face.line_height = px * 0.8, px * 0.2, px * 1.2
     end
+    local ok_em, strength = pcall(ftsize.getEmboldenHalfStrength, ftsize, 3 / 8)
+    face.embolden_half_strength = ok_em and strength or 0
+    -- KOReader's fallback fonts, for characters this font lacks. Also
+    -- what HarfBuzz shaping (libkoreader-xtext) asks for: a plain function.
+    face.getFallbackFont = function(num)
+        if not num or num == 0 then return face end
+        face.fallbacks = face.fallbacks or {}
+        local fb = face.fallbacks[num]
+        if fb == nil then
+            fb = false
+            local n = 0
+            for _, fb_path in ipairs(Text.fallbackPaths()) do
+                if fb_path ~= path then
+                    n = n + 1
+                    if n == num then
+                        fb = self:getFace(fb_path, px) or false
+                        break
+                    end
+                end
+            end
+            face.fallbacks[num] = fb
+        end
+        return fb
+    end
     self.faces[key] = face
     return face
+end
+
+--- The face to draw cp with: face, or the first fallback font that has it.
+function Renderer:faceForCp(face, cp)
+    if not face then return end
+    local cache = face.cp_faces
+    if not cache then
+        cache = {}
+        face.cp_faces = cache
+    end
+    local found = cache[cp]
+    if found == nil then
+        found = face
+        if cp > 0x20 and not face.ftsize:hasGlyph(cp) then
+            for n = 1, 16 do
+                local fb = face.getFallbackFont(n)
+                if not fb then break end
+                if fb.ftsize:hasGlyph(cp) then
+                    found = fb
+                    break
+                end
+            end
+        end
+        cache[cp] = found
+    end
+    return found
 end
 
 -- Stylesheets --------------------------------------------------------------
@@ -799,15 +867,16 @@ function Renderer:computeStyle(node, parent_cs, sheet, page_dir)
     end
     local function apply(d)
         local name, value = d.name, d.value
-        if name:sub(1, 8) == "-webkit-" then
-            local std = name:sub(9)
-            if std == "transform" or std == "transform-origin" then
+        local prefix = name:match("^%-webkit%-") or name:match("^%-epub%-")
+        if prefix then
+            local std = name:sub(#prefix + 1)
+            if std == "transform" or std == "transform-origin" or std == "writing-mode" then
                 if cs["_std_" .. std] then return end
                 name = std
             else
                 return
             end
-        elseif name == "transform" or name == "transform-origin" then
+        elseif name == "transform" or name == "transform-origin" or name == "writing-mode" then
             cs["_std_" .. name] = true
         end
         if value:lower() == "inherit" then
@@ -839,6 +908,15 @@ function Renderer:computeStyle(node, parent_cs, sheet, page_dir)
             cs[name] = value
         end
     end
+    -- dir and lang attributes (CSS can override dir)
+    local dir = node.attr.dir and node.attr.dir:lower()
+    if dir == "rtl" or dir == "ltr" then
+        cs.direction = dir
+    elseif dir == "auto" then
+        cs.direction = nil
+    end
+    local lang = node.attr["xml:lang"] or node.attr.lang
+    if lang and lang ~= "" then cs._lang = lang end
     local ua_normal = self.ua_sheet:matchedDeclarations(node)
     for _, d in ipairs(ua_normal) do apply(d) end
     local normal, important = sheet:matchedDeclarations(node)
@@ -907,6 +985,13 @@ function imageDimensions(path)
     local f = path and io.open(path, "rb")
     if not f then return end
     local head = f:read(65536) or ""
+    if head:sub(1, 2) == "\255\216" then
+        -- JPEG: the size can come after large metadata (EXIF, ICC profile,
+        -- thumbnail), so follow segment lengths through the file.
+        local w, h = jpegDimensions(f)
+        f:close()
+        return w, h
+    end
     f:close()
     local function be16(i) return head:byte(i) * 256 + head:byte(i + 1) end
     local function le16(i) return head:byte(i) + head:byte(i + 1) * 256 end
@@ -927,25 +1012,58 @@ function imageDimensions(path)
             local h = head:byte(28) + head:byte(29) * 256 + head:byte(30) * 65536
             return w + 1, h + 1
         end
-    elseif head:sub(1, 2) == "\255\216" then
-        local i = 3
-        while i + 9 <= #head do
-            if head:byte(i) ~= 0xFF then i = i + 1
+    end
+end
+
+--- Width, height of a JPEG from its frame header, reading only segment headers.
+function jpegDimensions(f)
+    local pos = 2
+    for _ = 1, 4096 do -- segments, bounded against hostile files
+        f:seek("set", pos)
+        local m = f:read(2)
+        if not m or #m < 2 then return end
+        if m:byte(1) ~= 0xFF then
+            pos = pos + 1 -- tolerate padding
+        else
+            local marker = m:byte(2)
+            if marker == 0xFF then
+                pos = pos + 1
+            elseif marker == 0xD8 or marker == 0x01 or (marker >= 0xD0 and marker <= 0xD7) then
+                pos = pos + 2
+            elseif marker == 0xD9 or marker == 0xDA then
+                return -- end of image, or image data before any frame header
             else
-                local marker = head:byte(i + 1)
+                local seg = f:read(7)
+                if not seg or #seg < 2 then return end
+                local len = seg:byte(1) * 256 + seg:byte(2)
                 if marker >= 0xC0 and marker <= 0xCF and marker ~= 0xC4 and marker ~= 0xC8 and marker ~= 0xCC then
-                    return be16(i + 7), be16(i + 5)
-                elseif marker == 0xD8 or marker == 0x01 or (marker >= 0xD0 and marker <= 0xD7) or marker == 0xFF then
-                    i = i + (marker == 0xFF and 1 or 2)
-                else
-                    i = i + 2 + be16(i + 2)
+                    if #seg < 7 then return end
+                    return seg:byte(6) * 256 + seg:byte(7), seg:byte(4) * 256 + seg:byte(5)
                 end
+                if len < 2 then return end
+                pos = pos + 2 + len
             end
         end
     end
 end
 
+--- Intrinsic size of an image, from its header (no decoding). Returns w, h or nil.
+function Renderer:imageSize(zip_path)
+    local size = self.image_sizes[zip_path]
+    if size == nil then
+        size = false
+        if not zip_path:lower():match("%.svg$") then
+            local w, h = imageDimensions(self:filePath(zip_path))
+            if w and h and w > 0 and h > 0 then size = { w, h } end
+        end
+        self.image_sizes[zip_path] = size
+    end
+    if size then return size[1], size[2] end
+end
+
 function Renderer:getImage(zip_path)
+    -- Laying out text only: pictures don't change where words go.
+    if self.text_only then return end
     local img = self.images[zip_path]
     if img == nil then
         img = false
@@ -1062,6 +1180,15 @@ function Renderer:layoutBox(node, cs, m, x, y, w, h, cb)
     return used
 end
 
+--- "rl" or "lr" for vertical writing modes, else nil.
+function verticalMode(cs)
+    local wm = cs["writing-mode"]
+    if not wm then return end
+    wm = wm:lower()
+    if wm == "vertical-rl" or wm == "tb-rl" or wm == "tb" or wm == "sideways-rl" then return "rl" end
+    if wm == "vertical-lr" or wm == "tb-lr" or wm == "sideways-lr" then return "lr" end
+end
+
 function Renderer:_layoutBox(node, cs, m, x, y, w, h, cb)
     local bl, bt = 0, 0 -- borders are not painted; treat as zero width
     local pl = self:len(cs, "padding-left", cb.w) or 0
@@ -1108,8 +1235,26 @@ function Renderer:_layoutBox(node, cs, m, x, y, w, h, cb)
         self:layoutSvg(node, cs, el_m, bl + pl, bt + pt, content_w, (h or 0) - 2 * bt - pt - pb)
         content_h = 0
     else
-        content_h = self:layoutChildren(node, cs, el_m, bl + pl, bt + pt, content_w,
-            h and (h - 2 * bt - pt - pb), child_cb)
+        local inner_h = h and (h - 2 * bt - pt - pb)
+        local wm = verticalMode(cs)
+        if wm and not self.flow_vertical then
+            -- Vertical text: lay the content out in a frame turned a quarter
+            -- turn, where lines run down the page and follow each other to
+            -- the left (vertical-rl) or to the right (vertical-lr).
+            local column = inner_h or (cb.h and math.max(0, cb.h - pt - pb)) or self.vp.h
+            local frame
+            if wm == "rl" then
+                frame = mmul(mtranslate(el_m, bl + pl + content_w, bt + pt), { 0, 1, -1, 0, 0, 0 })
+            else
+                frame = mmul(mtranslate(el_m, bl + pl, bt + pt), { 0, 1, 1, 0, 0, 0 })
+            end
+            self.flow_vertical = true
+            self:layoutChildren(node, cs, frame, 0, 0, column, content_w, child_cb)
+            self.flow_vertical = false
+            content_h = column
+        else
+            content_h = self:layoutChildren(node, cs, el_m, bl + pl, bt + pt, content_w, inner_h, child_cb)
+        end
     end
     local used_h = h or (content_h + pt + pb + 2 * bt)
     local min_h = self:len(cs, "min-height", cb.h)
@@ -1175,8 +1320,10 @@ function Renderer:replacedSize(node, cs, avail_w, avail_h)
     local src = node.attr.src or node.attr["xlink:href"] or node.attr.href
     local iw, ih = 300, 150
     if node.tag == "img" and src then
-        local img = self:getImage(Css.resolvePath(self.page_dir, src))
-        if img then iw, ih = img:getWidth(), img:getHeight() end
+        if not (w and h) then
+            local dw, dh = self:imageSize(Css.resolvePath(self.page_dir, src))
+            if dw then iw, ih = dw, dh end
+        end
     elseif node.tag == "svg" then
         local vb = node.attr.viewbox
         if vb then
@@ -1206,6 +1353,16 @@ end
 --- Lay out an absolutely positioned element against containing block cb.
 -- static_x/static_y: static position in page coords (for auto offsets).
 function Renderer:layoutAbsolute(node, cs, cb, static_px, static_py)
+    -- Positioned against its containing block, in page directions: it
+    -- starts its own vertical text if it has some.
+    local saved = self.flow_vertical
+    self.flow_vertical = false
+    local used = self:_layoutAbsolute(node, cs, cb, static_px, static_py)
+    self.flow_vertical = saved
+    return used
+end
+
+function Renderer:_layoutAbsolute(node, cs, cb, static_px, static_py)
     local cbw, cbh = cb.w, cb.h or self.vp.h
     local left = self:len(cs, "left", cbw)
     local right = self:len(cs, "right", cbw)
@@ -1417,8 +1574,14 @@ function Renderer:textStyle(cs, m)
     elseif px > LIMITS.max_font_px then
         logger.warn("fixed-layout: text too large, skipped", px)
     end
-    local r, g, b = parseColor(cs.color or "#000")
+    local color_v = cs.color or "#000"
+    local r, g, b, alpha = parseColor(color_v)
+    -- Read-along books lay invisible live text over words drawn into the art:
+    -- transparent text must take its place but never be painted.
+    local invisible = (alpha or 1) < 0.05
+        or (r == nil and color_v:lower():gsub("%s", "") == "transparent")
     local ts = {
+        invisible = invisible,
         m1 = m[1], m4 = m[4], m2 = m[2],
         face = face, k = k, bold = synth_bold, font_px = fs,
         ascent = face and face.ascender / k or fs * 0.8,
@@ -1446,13 +1609,18 @@ function Renderer:segmentInline(items, block_cs, m)
     m = m or IDENTITY
     local segs = {}
     local prev_space = true -- collapse leading whitespace
+    -- Whether the source has whitespace around each word, even collapsed
+    -- whitespace: it tells words apart for text selection (see buildTextLines).
+    local ws_pending, last_word_seg = false, nil
     for _, it in ipairs(items) do
         if it.br then
             table.insert(segs, { br = true, cs = it.cs })
             prev_space = true
+            ws_pending, last_word_seg = true, nil
         elseif it.img then
             table.insert(segs, { img = it.img, cs = it.cs, width = it.w, height = it.h })
             prev_space = false
+            ws_pending, last_word_seg = true, nil
         else
             local cs = it.cs
             local ws = (cs["white-space"] or "normal"):lower()
@@ -1474,37 +1642,26 @@ function Renderer:segmentInline(items, block_cs, m)
             local word = {}
             local function pushWord()
                 if #word == 0 then return end
-                local width, advs = 0, {}
-                local prev
-                for i, cp in ipairs(word) do
-                    local adv = 0
-                    if ts.face then
-                        local glyph = RenderText:getGlyph(ts.face, cp, ts.bold)
-                        adv = glyph and glyph.ax / ts.k or ts.font_px * 0.5
-                        if prev then
-                            local ok, kern = pcall(ts.face.ftsize.getKerning, ts.face.ftsize, prev, cp)
-                            if ok and kern ~= 0 then
-                                advs[i - 1] = advs[i - 1] + kern / ts.k
-                                width = width + kern / ts.k
-                            end
-                        end
-                    end
-                    adv = adv + ts.letter_spacing
-                    advs[i] = adv
-                    width = width + adv
-                    prev = cp
-                end
-                table.insert(segs, { cps = word, advs = advs, width = width, ts = ts, cs = cs,
-                    nowrap = ws == "nowrap" or ws == "pre" })
+                last_word_seg = { cps = word, ts = ts, cs = cs,
+                    nowrap = ws == "nowrap" or ws == "pre", space_before = ws_pending }
+                self:measureWord(last_word_seg, cs._lang)
+                table.insert(segs, last_word_seg)
+                ws_pending = false
                 word = {}
+            end
+            local function sawSpace()
+                pushWord()
+                if last_word_seg then last_word_seg.space_after = true end
+                ws_pending = true
+                segs.saw_space = true
             end
             for _, cp in ipairs(cps) do
                 if cp == 0x0A and preserve_nl then
-                    pushWord()
+                    sawSpace()
                     table.insert(segs, { br = true, cs = cs })
                     prev_space = true
                 elseif isSpaceCp(cp) then
-                    pushWord()
+                    sawSpace()
                     if preserve or not prev_space then
                         local sp = 0
                         if ts.face then
@@ -1516,6 +1673,12 @@ function Renderer:segmentInline(items, block_cs, m)
                     end
                     prev_space = true
                 else
+                    -- Chinese and Japanese: a line may break between any two
+                    -- characters, except around some punctuation.
+                    if #word > 0 and (Text.isCJK(cp) or Text.isCJK(word[#word]))
+                            and not Text.noBreakBefore(cp) and not Text.noBreakAfter(word[#word]) then
+                        pushWord()
+                    end
                     table.insert(word, cp)
                     prev_space = false
                 end
@@ -1526,6 +1689,132 @@ function Renderer:segmentInline(items, block_cs, m)
     return segs
 end
 
+--- Measure a word (seg.cps in style seg.ts): sets seg.width and how to draw
+-- it. Words in scripts that need shaping (Arabic, Hebrew, Indic...) are
+-- shaped by HarfBuzz into seg.glyphs; others are drawn one glyph per
+-- character (seg.advs), from a fallback font when the book's font lacks one
+-- (seg.faces). In vertical text, Chinese and Japanese characters stand
+-- upright (seg.upright), with vertical forms of punctuation (seg.vidx).
+function Renderer:measureWord(seg, lang)
+    local ts, cps = seg.ts, seg.cps
+    seg.dir = Text.wordDirection(cps)
+    local shaped = seg.dir == "rtl"
+    for _, cp in ipairs(cps) do
+        if Text.isCJK(cp) then seg.cjk = true end
+        if not shaped and Text.needsShaping(cp) then shaped = true end
+    end
+    if shaped and ts.face then
+        local glyphs, width = Text.shape(ts.face, Text.encode(cps), seg.dir == "rtl", lang)
+        if glyphs then
+            for _, g in ipairs(glyphs) do g.adv = g.adv / ts.k end -- offsets stay in device px
+            seg.glyphs, seg.width = glyphs, width / ts.k
+            return
+        end
+    end
+    local vertical = self.flow_vertical
+    local width, advs, faces, upright, vidx = 0, {}, nil, nil, nil
+    local prev, prev_face
+    for i, cp in ipairs(cps) do
+        local adv = 0
+        if ts.face then
+            local face = self:faceForCp(ts.face, cp)
+            if face ~= ts.face then
+                faces = faces or {}
+                faces[i] = face
+            end
+            if vertical and Text.isCJK(cp) then
+                upright = upright or {}
+                upright[i] = true
+                adv = ts.font_px
+                if Text.hasVerticalForm(cp) then
+                    local index = Text.verticalGlyph(face, cp)
+                    if index then
+                        vidx = vidx or {}
+                        vidx[i] = index
+                    end
+                end
+            else
+                local glyph = RenderText:getGlyph(face, cp, ts.bold)
+                adv = glyph and glyph.ax / ts.k or ts.font_px * 0.5
+                if prev and face == ts.face and prev_face == ts.face then
+                    local ok, kern = pcall(face.ftsize.getKerning, face.ftsize, prev, cp)
+                    if ok and kern ~= 0 then
+                        advs[i - 1] = advs[i - 1] + kern / ts.k
+                        width = width + kern / ts.k
+                    end
+                end
+            end
+            prev_face = face
+        end
+        adv = adv + ts.letter_spacing
+        advs[i] = adv
+        width = width + adv
+        prev = cp
+    end
+    seg.advs, seg.width, seg.faces, seg.upright, seg.vidx = advs, width, faces, upright, vidx
+end
+
+--- Display order of a line's segments (words, spaces, images), by the
+-- Unicode bidi algorithm applied to whole words: right-to-left words are
+-- reversed, and left-to-right runs (Latin, numbers) inside right-to-left
+-- text keep their order. Returns indices into segs.
+function visualOrder(segs, para_rtl)
+    local n = #segs
+    local order = {}
+    for i = 1, n do order[i] = i end
+    local any_rtl = para_rtl
+    if not any_rtl then
+        for i = 1, n do if segs[i].dir == "rtl" then any_rtl = true break end end
+    end
+    if not any_rtl then return order end
+    local base = para_rtl and 1 or 0
+    local levels = {}
+    for i = 1, n do
+        local d = segs[i].dir
+        if d == "rtl" then
+            levels[i] = 1
+        elseif d == "ltr" or d == "num" then
+            levels[i] = para_rtl and 2 or 0
+        end
+    end
+    -- Neutrals (spaces, punctuation, images) between two runs of the same
+    -- direction take it; otherwise the paragraph's.
+    local i = 1
+    while i <= n do
+        if levels[i] then
+            i = i + 1
+        else
+            local j = i
+            while j <= n and not levels[j] do j = j + 1 end
+            local before = i > 1 and levels[i - 1] or base
+            local after = j <= n and levels[j] or base
+            local level = before == after and before or base
+            for k = i, j - 1 do levels[k] = level end
+            i = j
+        end
+    end
+    local max_level = 0
+    for k = 1, n do max_level = math.max(max_level, levels[k]) end
+    for level = max_level, 1, -1 do
+        local a = 1
+        while a <= n do
+            if levels[order[a]] >= level then
+                local b = a
+                while b < n and levels[order[b + 1]] >= level do b = b + 1 end
+                local x, y = a, b
+                while x < y do
+                    order[x], order[y] = order[y], order[x]
+                    x, y = x + 1, y - 1
+                end
+                a = b + 1
+            else
+                a = a + 1
+            end
+        end
+    end
+    return order
+end
+
 --- Lay out inline items into lines and emit text/image ops. Returns height.
 function Renderer:layoutLines(items, block_cs, m, x0, y0, width)
     local segs = self:segmentInline(items, block_cs, m)
@@ -1534,10 +1823,35 @@ function Renderer:layoutLines(items, block_cs, m, x0, y0, width)
     for _, s in ipairs(segs) do
         if not s.space and not (s.br and false) then has_content = true break end
     end
-    if not has_content then return 0 end
+    if not has_content then
+        -- A whitespace-only box (InDesign places spaces on their own)
+        -- still separates the words around it.
+        local words = self.words
+        if segs.saw_space and words and #words > 0 then words[#words].space_after = true end
+        return 0
+    end
 
     local strut = self:textStyle(block_cs, m)
-    local align = (block_cs["text-align"] or "left"):lower()
+    -- Paragraph direction: CSS direction (or the dir attribute), else that
+    -- of its first strong character, as for dir="auto".
+    local para_rtl = false
+    local direction = block_cs.direction and block_cs.direction:lower()
+    if direction == "rtl" then
+        para_rtl = true
+    elseif direction ~= "ltr" then
+        for _, s in ipairs(segs) do
+            if s.dir == "rtl" then para_rtl = true break end
+            if s.dir == "ltr" then break end
+        end
+    end
+    local vertical = self.flow_vertical
+    local axis = vertical and "ttb" or (para_rtl and "rtl" or "ltr")
+    local align = (block_cs["text-align"] or "start"):lower()
+    if align == "start" or align == "-webkit-auto" or align == "auto" then
+        align = para_rtl and "right" or "left"
+    elseif align == "end" then
+        align = para_rtl and "left" or "right"
+    end
     local indent = toPx(block_cs["text-indent"], width, block_cs._font_px, self.vp) or 0
 
     -- Break into lines
@@ -1587,21 +1901,29 @@ function Renderer:layoutLines(items, block_cs, m, x0, y0, width)
                 above = math.max(above, s.height)
             end
         end
-        local baseline = y + above
-        local lx = x0 + (li == 1 and indent or 0)
+        -- In vertical text, a line is a column, centred on its baseline.
+        local baseline = vertical and (y + (above + below) / 2) or (y + above)
+        local lx = x0 + (li == 1 and not para_rtl and indent or 0)
         local extra_per_space = 0
         local slack = width - ln.width - (li == 1 and indent or 0)
-        if align == "center" then
+        local line_align = align
+        if align == "justify" and (ln.forced or slack <= 0) then
+            line_align = para_rtl and "right" or "left"
+        end
+        if line_align == "center" then
             lx = lx + slack / 2
-        elseif align == "right" or align == "end" then
+        elseif line_align == "right" then
             lx = lx + slack
-        elseif align == "justify" and not ln.forced and slack > 0 then
+        elseif line_align == "justify" then
             local spaces = 0
             for _, s in ipairs(ln.segs) do if s.space then spaces = spaces + 1 end end
             if spaces > 0 then extra_per_space = slack / spaces end
         end
         local pen = lx
-        for _, s in ipairs(ln.segs) do
+        local pieces = {}
+        local order = visualOrder(ln.segs, para_rtl)
+        for _, i in ipairs(order) do
+            local s = ln.segs[i]
             if s.space then
                 pen = pen + s.width + extra_per_space
             elseif s.img then
@@ -1614,11 +1936,29 @@ function Renderer:layoutLines(items, block_cs, m, x0, y0, width)
             else
                 local visible = (s.cs.visibility or "visible") ~= "hidden"
                 if visible and s.ts.face then
-                    self:emit{ kind = "text", m = m, x = pen, y = baseline, cps = s.cps, advs = s.advs,
-                        ts = s.ts }
+                    if not s.ts.invisible and not self.text_only then
+                        self:emit{ kind = "text", m = m, x = pen, y = baseline, seg = s, ts = s.ts,
+                            vertical = vertical }
+                    end
+                    -- Transparent text is kept: in read-along books it is the
+                    -- only real text, laid over words drawn into the picture.
+                    -- joined: the word before it (in reading order) has no space between.
+                    local prev = ln.segs[i - 1]
+                    local piece = self:collectWord(m, pen, baseline, s, prev ~= nil and prev.cps ~= nil, axis)
+                    if piece then
+                        piece.logical = i
+                        pieces[#pieces + 1] = piece
+                    end
                 end
                 pen = pen + s.width
             end
+        end
+        -- Text selection reads words in reading order, not display order.
+        table.sort(pieces, function(a, b) return a.logical < b.logical end)
+        local words = self.words
+        for _, piece in ipairs(pieces) do
+            if #words >= LIMITS.max_page_words then break end
+            words[#words + 1] = piece
         end
         y = y + above + below
     end
@@ -1793,24 +2133,69 @@ function Renderer:paintOp(bb, op)
         if scaled ~= src then scaled:free() end
         if rotated then rotated:free() end
     elseif op.kind == "text" then
-        local ts = op.ts
-        local c = ts.color
-        local color = Blitbuffer.ColorRGB32(c[1], c[2], c[3], 0xFF)
-        local pen = op.x
-        for i, cp in ipairs(op.cps) do
-            local glyph = RenderText:getGlyph(ts.face, cp, ts.bold)
-            if glyph then
-                local px, py = mapply(op.m, pen, op.y)
-                local gx = math.floor(px * S + 0.5) + glyph.l
-                local gy = math.floor(py * S + 0.5) - glyph.t
-                local gw, gh = glyph.bb:getWidth(), glyph.bb:getHeight()
-                local cx, cy, cw, ch = clipRect(gx, gy, gw, gh, op.clip, bw, bh)
-                if cx then
-                    bb:colorblitFromRGB32(glyph.bb, cx, cy, cx - gx, cy - gy, cw, ch, color)
-                end
-            end
-            pen = pen + op.advs[i]
+        self:paintText(bb, op, bw, bh)
+    end
+end
+
+--- A glyph turned a quarter turn clockwise (for sideways text in vertical lines).
+function Renderer:rotatedGlyph(glyph)
+    local rbb = self.rotated_glyphs[glyph.bb]
+    if not rbb then
+        rbb = glyph.bb:rotatedCopy(270) -- (Blitbuffer turns counter-clockwise)
+        self.rotated_glyphs[glyph.bb] = rbb
+    end
+    return rbb
+end
+
+function Renderer:paintText(bb, op, bw, bh)
+    local S = self.S
+    local ts, s = op.ts, op.seg
+    local c = ts.color
+    local color = Blitbuffer.ColorRGB32(c[1], c[2], c[3], 0xFF)
+    local function blit(gbb, gx, gy)
+        local cx, cy, cw, ch = clipRect(gx, gy, gbb:getWidth(), gbb:getHeight(), op.clip, bw, bh)
+        if cx then
+            bb:colorblitFromRGB32(gbb, cx, cy, cx - gx, cy - gy, cw, ch, color)
         end
+    end
+    local function round(v) return math.floor(v + 0.5) end
+    local pen = op.x
+    -- Each glyph: the face to draw with, the glyph, offsets (device px).
+    local n = s.glyphs and #s.glyphs or #s.cps
+    for i = 1, n do
+        local face, glyph, xo, yo, adv
+        if s.glyphs then
+            local g = s.glyphs[i]
+            face, xo, yo, adv = g.face, g.xo, g.yo, g.adv
+            glyph = RenderText:getGlyphByIndex(face, g.index, ts.bold)
+        else
+            face, xo, yo, adv = s.faces and s.faces[i] or ts.face, 0, 0, s.advs[i]
+            local index = s.vidx and s.vidx[i]
+            if index then
+                glyph = RenderText:getGlyphByIndex(face, index, ts.bold)
+            else
+                glyph = RenderText:getGlyph(face, s.cps[i], ts.bold)
+            end
+        end
+        if glyph then
+            local px, py = mapply(op.m, pen, op.y)
+            px, py = px * S, py * S
+            if not op.vertical then
+                blit(glyph.bb, round(px) + glyph.l + xo, round(py) - glyph.t - yo)
+            elseif s.upright and s.upright[i] then
+                -- Upright: centred across the column, its em box from the pen down.
+                local em = ts.font_px * ts.k
+                local top = py + (em - (face.ascender + face.descender)) / 2
+                blit(glyph.bb, round(px - (glyph.ax or em) / 2) + glyph.l, round(top + face.ascender) - glyph.t)
+            else
+                -- Sideways: turned clockwise, its baseline down the column,
+                -- ascenders to the right.
+                local base_x = px - (ts.face.ascender - ts.face.descender) / 2
+                local rbb = self:rotatedGlyph(glyph)
+                blit(rbb, round(base_x + yo) + glyph.t - glyph.bb:getHeight(), round(py + xo) + glyph.l)
+            end
+        end
+        pen = pen + adv
     end
 end
 
@@ -1841,23 +2226,43 @@ function Renderer:pageViewport(root)
     end
 end
 
---- Render one spine item. Returns a BlitBuffer (RGB32) or nil, err.
--- max_w/max_h: the output box, in device pixels; the page is scaled to fit.
-function Renderer:renderPage(index, max_w, max_h)
-    local item = self.info.spine[index]
-    if not item then return nil, "no such page" end
+--- Reset per-page state before laying out page `index`.
+function Renderer:beginPage(index, max_w, max_h)
     self.images = {}
     self.page_bytes = 0
     self.depth = 0
     self.text_styles = setmetatable({}, { __mode = "k" })
-    max_w = math.max(16, math.min(max_w, LIMITS.max_out_side))
-    max_h = math.max(16, math.min(max_h, LIMITS.max_out_side))
     self.page_index = index
-    local ok, bb_or_err = pcall(self._renderPage, self, item, max_w, max_h)
+    self.words = {}
+    self.flow_vertical = false
+    self.rotated_glyphs = {}
+    return math.max(16, math.min(max_w, LIMITS.max_out_side)), math.max(16, math.min(max_h, LIMITS.max_out_side))
+end
+
+function Renderer:endPage()
     for _, img in pairs(self.images) do
         if img then img:free() end
     end
     self.images = {}
+    self.ops = nil
+    self.words = nil
+    for _, rbb in pairs(self.rotated_glyphs or {}) do rbb:free() end
+    self.rotated_glyphs = nil
+end
+
+--- Render one spine item. Returns a BlitBuffer (RGB32) or nil, err.
+-- max_w/max_h: the output box, in device pixels; the page is scaled to fit.
+-- The page's text is kept as a side effect (see getPageText).
+function Renderer:renderPage(index, max_w, max_h)
+    local item = self.info.spine[index]
+    if not item then return nil, "no such page" end
+    max_w, max_h = self:beginPage(index, max_w, max_h)
+    local ok, bb_or_err = pcall(self._renderPage, self, item, max_w, max_h)
+    if ok and self.page_text[index] == nil then
+        local ok_text, lines = pcall(self.buildTextLines, self, self.words)
+        if ok_text then self.page_text[index] = lines end
+    end
+    self:endPage()
     if not ok then
         logger.warn("fixed-layout: page", index, "failed:", bb_or_err)
         return nil, bb_or_err
@@ -1865,9 +2270,171 @@ function Renderer:renderPage(index, max_w, max_h)
     return bb_or_err
 end
 
-function Renderer:_renderPage(item, max_w, max_h)
-    self.page_dir = dirname(item.path)
+--- The words of a page, as KOReader's text selection expects them: a list
+-- of lines, each a list of { word, x0, y0, x1, y1 } in page units (the same
+-- units as pageSize), with the line's own x0, y0, x1, y1. Lays the page out
+-- without drawing it (no images are decoded) unless it was already rendered.
+-- max_w/max_h: the screen size, so fonts are measured as they are drawn.
+function Renderer:getPageText(index, max_w, max_h)
+    local lines = self.page_text[index]
+    if lines ~= nil then return lines end
+    local item = self.info.spine[index]
+    if not item then return end
     if item.media_type:find("^image/") then
+        self.page_text[index] = {}
+        return self.page_text[index]
+    end
+    max_w, max_h = self:beginPage(index, max_w, max_h)
+    self.text_only = true
+    local ok, err = pcall(function()
+        self:_layoutPage(item, max_w, max_h)
+        lines = self:buildTextLines(self.words)
+    end)
+    self.text_only = false
+    self:endPage()
+    if not ok then
+        -- Not remembered: it may work next time (e.g. after memory is freed).
+        logger.warn("fixed-layout: reading text of page", index, "failed:", err)
+        return {}
+    end
+    self.page_text[index] = lines
+    return lines
+end
+
+local function utf8Encode(cps)
+    local out = {}
+    for i, cp in ipairs(cps) do
+        if cp < 0x80 then
+            out[i] = string.char(cp)
+        elseif cp < 0x800 then
+            out[i] = string.char(0xC0 + math.floor(cp / 0x40), 0x80 + cp % 0x40)
+        elseif cp < 0x10000 then
+            out[i] = string.char(0xE0 + math.floor(cp / 0x1000), 0x80 + math.floor(cp / 0x40) % 0x40, 0x80 + cp % 0x40)
+        else
+            out[i] = string.char(0xF0 + math.floor(cp / 0x40000), 0x80 + math.floor(cp / 0x1000) % 0x40,
+                0x80 + math.floor(cp / 0x40) % 0x40, 0x80 + cp % 0x40)
+        end
+    end
+    return table.concat(out)
+end
+
+--- Keep a laid-out word piece (segment s at pen x, baseline y, under m).
+-- joined: it directly follows another piece of the same word.
+-- axis: the line's reading direction on the page: "ltr", "rtl" or "ttb".
+-- Returns the piece, which the caller adds to self.words.
+function Renderer:collectWord(m, x, baseline, s, joined, axis)
+    if not self.words then return end
+    local ts = s.ts
+    local top = axis == "ttb" and (baseline - (ts.ascent + ts.descent) / 2) or (baseline - ts.ascent)
+    local bx, by, bw, bh = mbbox(m, x, top, s.width, ts.ascent + ts.descent)
+    return { text = utf8Encode(s.cps), x0 = bx, y0 = by, x1 = bx + bw, y1 = by + bh, joined = joined,
+        space_before = s.space_before, space_after = s.space_after, axis = axis or "ltr", cjk = s.cjk }
+end
+
+local function overlapRatio(a, b)
+    local w = math.min(a.x1, b.x1) - math.max(a.x0, b.x0)
+    local h = math.min(a.y1, b.y1) - math.max(a.y0, b.y0)
+    if w <= 0 or h <= 0 then return 0 end
+    local area = math.min((a.x1 - a.x0) * (a.y1 - a.y0), (b.x1 - b.x0) * (b.y1 - b.y0))
+    return area > 0 and w * h / area or 0
+end
+
+-- Position of a box along its line's reading direction (start, end), and
+-- across it (from, to), so the same tests work for left-to-right,
+-- right-to-left and vertical text.
+local function along(b, axis)
+    if axis == "rtl" then return -b.x1, -b.x0 end
+    if axis == "ttb" then return b.y0, b.y1 end
+    return b.x0, b.x1
+end
+
+local function across(b, axis)
+    if axis == "ttb" then return b.x0, b.x1 end
+    return b.y0, b.y1
+end
+
+--- Do boxes a then b follow each other on one line? Returns that, and
+-- the gap between them along the line, relative to the line's thickness.
+local function sameLine(a, b, axis, min_overlap)
+    local a0, a1 = across(a, axis)
+    local b0, b1 = across(b, axis)
+    local size = math.min(a1 - a0, b1 - b0)
+    if size <= 0 or math.min(a1, b1) - math.max(a0, b0) < min_overlap * size then return false end
+    local a_start, a_end = along(a, axis)
+    local b_start = along(b, axis)
+    if b_start <= a_start then return false end
+    return true, (b_start - a_end) / size
+end
+
+--- Turn word pieces (in document order, which is reading order) into lines.
+function Renderer:buildTextLines(pieces)
+    local vp_w, vp_h = self:pageSize(self.page_index)
+    -- 1. Pieces of one word: split by styling (as in "l'<b>attention</b>"),
+    -- or placed one by one, as InDesign does for kerned letters. Chinese and
+    -- Japanese characters stay apart: each can be selected and looked up.
+    local words = {}
+    local prev
+    for _, p in ipairs(pieces or {}) do
+        local last = words[#words]
+        local joined = false
+        if prev and last and p.axis == prev.axis and not p.cjk and not prev.cjk then
+            if p.joined then
+                joined = true
+            elseif not prev.space_after and not p.space_before then
+                -- No whitespace between them in the source: one word if they
+                -- touch on the same line. (Positions are approximate when a
+                -- book's fonts are replaced, so the gap allowed is generous.)
+                local same, gap = sameLine(prev, p, p.axis, 0.6)
+                joined = same and gap < 0.5
+            end
+        end
+        prev = p
+        if joined then
+            last.word = last.word .. p.text
+            last.x0, last.y0 = math.min(last.x0, p.x0), math.min(last.y0, p.y0)
+            last.x1, last.y1 = math.max(last.x1, p.x1), math.max(last.y1, p.y1)
+        else
+            words[#words + 1] = { word = p.text, x0 = p.x0, y0 = p.y0, x1 = p.x1, y1 = p.y1, axis = p.axis }
+        end
+    end
+    -- 2. Drop words off the page, and copies of a word at the same place
+    -- (some books have both a visible and a transparent copy).
+    local kept, seen = {}, {}
+    for _, w in ipairs(words) do
+        if w.word ~= "" and w.x1 > 0 and w.y1 > 0 and w.x0 < vp_w and w.y0 < vp_h then
+            local dup = false
+            for _, other in ipairs(seen[w.word] or {}) do
+                if overlapRatio(w, other) > 0.5 then dup = true break end
+            end
+            if not dup then
+                seen[w.word] = seen[w.word] or {}
+                table.insert(seen[w.word], w)
+                kept[#kept + 1] = w
+            end
+        end
+    end
+    -- 3. Lines: consecutive words in the same band, moving on in the
+    -- reading direction (compared by where they start: boxes can overlap
+    -- with replaced fonts). A vertical line is a column.
+    local lines = {}
+    local line
+    for _, w in ipairs(kept) do
+        local last = line and line[#line]
+        if last and w.axis == line.axis and sameLine(last, w, w.axis, 0.5) then
+            line[#line + 1] = w
+            line.x0, line.y0 = math.min(line.x0, w.x0), math.min(line.y0, w.y0)
+            line.x1, line.y1 = math.max(line.x1, w.x1), math.max(line.y1, w.y1)
+        else
+            line = { w, x0 = w.x0, y0 = w.y0, x1 = w.x1, y1 = w.y1, axis = w.axis }
+            lines[#lines + 1] = line
+        end
+    end
+    return lines
+end
+
+function Renderer:_renderPage(item, max_w, max_h)
+    if item.media_type:find("^image/") then
+        self.page_dir = dirname(item.path)
         local img = self:getImage(item.path)
         if not img then error("cannot decode image page") end
         local s = math.min(max_w / img:getWidth(), max_h / img:getHeight())
@@ -1880,7 +2447,23 @@ function Renderer:_renderPage(item, max_w, max_h)
         scaled:free()
         return out
     end
+    local out_w, out_h, bg = self:_layoutPage(item, max_w, max_h)
+    local bb = Blitbuffer.new(out_w, out_h, Blitbuffer.TYPE_BBRGB32)
+    bb:fill(Blitbuffer.ColorRGB32(bg[1], bg[2], bg[3], 0xFF))
+    table.sort(self.ops, function(a, b)
+        if a.z ~= b.z then return a.z < b.z end
+        return a.seq < b.seq
+    end)
+    for _, op in ipairs(self.ops) do
+        self:paintOp(bb, op)
+    end
+    return bb
+end
 
+--- Lay out an XHTML page into self.ops (paint operations) and self.words.
+-- Returns the output width, height and background colour.
+function Renderer:_layoutPage(item, max_w, max_h)
+    self.page_dir = dirname(item.path)
     local src = readFile(self:filePath(item.path))
     if not src then error("missing page " .. item.path) end
     local root = Xml.parse(src, true)
@@ -1898,16 +2481,16 @@ function Renderer:_renderPage(item, max_w, max_h)
     local html = Xml.find(root, "html") or root
     local html_cs = self:computeStyle(html, nil, self.sheet, self.page_dir)
     local body = Xml.find(html, "body")
-    local bg_r, bg_g, bg_b = 255, 255, 255
+    local bg = { 255, 255, 255 }
     do
         local r, g, b, a = parseColor(html_cs["background-color"])
-        if r and a > 0.5 then bg_r, bg_g, bg_b = r, g, b end
+        if r and a > 0.5 then bg = { r, g, b } end
     end
     if body then
         local body_cs = self:computeStyle(body, html_cs, self.sheet, self.page_dir)
         if not html_cs["background-color"] then
             local r, g, b, a = parseColor(body_cs["background-color"])
-            if r and a > 0.5 then bg_r, bg_g, bg_b = r, g, b end
+            if r and a > 0.5 then bg = { r, g, b } end
         end
         local ml = self:len(body_cs, "margin-left", vp.w) or 0
         local mr = self:len(body_cs, "margin-right", vp.w) or 0
@@ -1924,18 +2507,88 @@ function Renderer:_renderPage(item, max_w, max_h)
             self:layoutBox(body, body_cs, IDENTITY, ml, mt, w, h or vp.h, self.icb)
         end
     end
+    return out_w, out_h, bg
+end
 
-    local bb = Blitbuffer.new(out_w, out_h, Blitbuffer.TYPE_BBRGB32)
-    bb:fill(Blitbuffer.ColorRGB32(bg_r, bg_g, bg_b, 0xFF))
-    table.sort(self.ops, function(a, b)
-        if a.z ~= b.z then return a.z < b.z end
-        return a.seq < b.seq
-    end)
-    for _, op in ipairs(self.ops) do
-        self:paintOp(bb, op)
+-- Table of contents -----------------------------------------------------------
+
+--- Spine index of a zip path, or nil.
+function Renderer:spineIndex(path)
+    if not self.spine_index then
+        self.spine_index = {}
+        for i, item in ipairs(self.info.spine) do
+            self.spine_index[item.path] = self.spine_index[item.path] or i
+        end
     end
-    self.ops = nil
-    return bb
+    return self.spine_index[path]
+end
+
+local function cleanTitle(s)
+    return util.trim((s or ""):gsub("%s+", " "))
+end
+
+--- The book's table of contents, as KOReader expects for paged documents:
+-- a list of { title, page, depth }. Read from the EPUB 3 navigation
+-- document, or the EPUB 2 NCX. Entries for files that aren't pages are left out.
+function Renderer:getToc()
+    if self.toc then return self.toc end
+    local toc = {}
+    local function add(title, href, base_dir, depth)
+        local page = href and self:spineIndex(Css.resolvePath(base_dir, href))
+        title = cleanTitle(title)
+        if page and title ~= "" and #toc < LIMITS.max_toc_entries then
+            table.insert(toc, { title = title, page = page, depth = depth })
+        end
+    end
+    local ok, err = pcall(function()
+        local nav = self.info.nav_path and readFile(self:filePath(self.info.nav_path))
+        if nav then
+            local base = dirname(self.info.nav_path)
+            local root = Xml.parse(nav, true)
+            local toc_nav
+            for _, n in ipairs(Xml.findAll(root, "nav")) do
+                if (n.attr["epub:type"] or n.attr.type or ""):find("toc") then toc_nav = n break end
+            end
+            local function walk(ol, depth)
+                if depth > 8 then return end
+                for _, li in ipairs(ol.children or {}) do
+                    if li.tag == "li" then
+                        for _, c in ipairs(li.children or {}) do
+                            if c.tag == "a" then
+                                add(Xml.textContent(c), c.attr.href, base, depth)
+                            elseif c.tag == "ol" then
+                                walk(c, depth + 1)
+                            end
+                        end
+                    end
+                end
+            end
+            local ol = toc_nav and Xml.find(toc_nav, "ol")
+            if ol then walk(ol, 1) end
+        end
+        if #toc == 0 and self.info.ncx_path then
+            local ncx = readFile(self:filePath(self.info.ncx_path))
+            if ncx then
+                local base = dirname(self.info.ncx_path)
+                local function walk(node, depth)
+                    if depth > 8 then return end
+                    for _, c in ipairs(node.children or {}) do
+                        if c.tag == "navpoint" then
+                            local label = Xml.find(c, "navlabel")
+                            local content = Xml.find(c, "content")
+                            add(label and Xml.textContent(label), content and content.attr.src, base, depth)
+                            walk(c, depth + 1)
+                        end
+                    end
+                end
+                local map = Xml.find(Xml.parse(ncx), "navmap")
+                if map then walk(map, 1) end
+            end
+        end
+    end)
+    if not ok then logger.warn("fixed-layout: cannot read table of contents:", err) end
+    self.toc = toc
+    return toc
 end
 
 return Renderer

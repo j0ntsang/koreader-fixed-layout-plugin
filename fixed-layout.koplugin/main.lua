@@ -46,6 +46,8 @@ local SETTINGS_KEY = "fixed_layout"
 local IN_PROGRESS_KEY = "fixed_layout_in_progress"
 -- Per-book setting: the user chose the reflowed view for this book.
 local SKIP_KEY = "fixed_layout_skip"
+-- Per-book setting: two-page spreads "auto" (in landscape), "on" or "off".
+local SPREADS_KEY = "fixed_layout_spreads"
 
 local FixedLayout = WidgetContainer:extend{
     name = "fixed-layout",
@@ -122,12 +124,23 @@ local function decide(file, doc_settings)
     return "designed"
 end
 
---- Picture books read best one whole page per screen.
+--- Picture books read best one whole page per screen, page by page.
+-- Only for books never opened as designed: the user's choices then stick.
 local function setPageViewDefaults(doc_settings)
-    if not doc_settings:has("zoom_mode") and not doc_settings:has("kopt_zoom_mode_genus") then
-        doc_settings:saveSetting("kopt_zoom_mode_genus", 4) -- fit full page
-        return true
+    local changed = false
+    if not doc_settings:has("zoom_mode") and not doc_settings:has("kopt_zoom_mode_genus")
+            and not doc_settings:has("normal_zoom_mode") then
+        -- Fit the whole page. Both are needed: ReaderZooming reads the first,
+        -- the settings bar's listener the second (else the global default).
+        doc_settings:saveSetting("zoom_mode", "page")
+        doc_settings:saveSetting("normal_zoom_mode", "page")
+        changed = true
     end
+    if not doc_settings:has("kopt_page_scroll") then
+        doc_settings:saveSetting("kopt_page_scroll", 0)
+        changed = true
+    end
+    return changed
 end
 
 --- Route fixed-layout EPUBs to FxlDocument whenever KOReader opens a book
@@ -177,9 +190,63 @@ function FixedLayout:init()
         if not ok then logger.err("fixed-layout: cannot intercept opening books:", err) end
     end
 
+    if self:isShowingAsDesigned() then
+        -- The bottom settings bar: only the options that work for pages
+        -- drawn as designed. Done before the book's settings are read.
+        if self.ui.config then
+            local ok, err = pcall(function() require("fxl_options").apply(self.ui.config) end)
+            if not ok then logger.err("fixed-layout: cannot set up the settings bar:", err) end
+        end
+        self.ui.document.spread_mode = self.ui.doc_settings:readSetting(SPREADS_KEY) or "auto"
+        local ok, err = pcall(self.showSpreadHighlights, self)
+        if not ok then logger.err("fixed-layout: cannot set up highlights in spreads:", err) end
+    end
+
     if self.ui.menu then
         self.ui.menu:registerToMainMenu(self)
     end
+end
+
+--- In two-page view, KOReader draws the highlights of the page it shows:
+-- have it draw those of both pages of the spread. (For this reader only.)
+function FixedLayout:showSpreadHighlights()
+    local highlight, document = self.ui.highlight, self.ui.document
+    if not highlight or highlight.getPageSavedHighlights == nil then return end
+    local original = highlight.getPageSavedHighlights
+    highlight.getPageSavedHighlights = function(hl, page)
+        local first, last = document:getShownPages(page)
+        if first == last then return original(hl, page) end
+        local items, idx_offset = {}, nil
+        for index, item in ipairs(hl.ui.annotation.annotations) do
+            if item.drawer and item.pos0.page <= last and first <= item.pos1.page then
+                idx_offset = idx_offset or index - 1
+                if item.ext then -- spans pages: one part per page shown
+                    for p = math.max(first, item.pos0.page), math.min(last, item.pos1.page) do
+                        table.insert(items, hl:getSavedExtendedHighlightPage(item, p, index))
+                    end
+                else
+                    -- (parent: its index, as items of both pages are listed)
+                    table.insert(items, setmetatable({ parent = index }, { __index = item }))
+                end
+            end
+        end
+        return items, idx_offset
+    end
+end
+
+--- The screen turned or was resized: pages may now be shown in pairs, or alone.
+function FixedLayout:onSetDimensions()
+    if self:isShowingAsDesigned() and self.ui.view and self.ui.view.resetHighlightBoxesCache then
+        self.ui.view:resetHighlightBoxesCache()
+    end
+end
+
+function FixedLayout:setSpreadMode(mode)
+    self.ui.doc_settings:saveSetting(SPREADS_KEY, mode)
+    self.ui.document.spread_mode = mode
+    self.ui.document:resetShownPages()
+    -- Reopen at the same page, so every view module picks up the new page size.
+    self.ui:reloadDocument(nil, true)
 end
 
 --- Delete temporary files left by a previous run, and the page-image (CBZ)
@@ -265,6 +332,24 @@ function FixedLayout:onCloseDocument()
     end
 end
 
+local function spreadItems(self, items)
+    for _, item in ipairs(items) do
+        local mode = item.mode
+        item.mode = nil
+        item.radio = true
+        item.checked_func = function()
+            local doc = self.ui.document
+            return doc ~= nil and (doc.spread_mode or "auto") == mode
+        end
+        item.callback = guard("spreads", function()
+            if self:isShowingAsDesigned() and self.ui.document.spread_mode ~= mode then
+                self:setSpreadMode(mode)
+            end
+        end)
+    end
+    return items
+end
+
 function FixedLayout:addToMainMenu(menu_items)
     menu_items.fixed_layout = {
         text = _("Fixed-layout books"),
@@ -293,7 +378,16 @@ function FixedLayout:addToMainMenu(menu_items)
                 text = _("Show this book reflowed"),
                 enabled_func = function() return self:isShowingAsDesigned() end,
                 callback = guard("menu reflow", function() self:openReflowed(self.ui.document.file) end),
+            },
+            {
+                text = _("Two-page spreads"),
+                enabled_func = function() return self:isShowingAsDesigned() end,
                 separator = true,
+                sub_item_table = spreadItems(self, {
+                    { mode = "auto", text = _("In landscape") },
+                    { mode = "on", text = _("Always") },
+                    { mode = "off", text = _("Never") },
+                }),
             },
             {
                 text = _("Show fixed-layout EPUBs as designed"),

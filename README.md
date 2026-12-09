@@ -19,6 +19,11 @@ When you open a fixed-layout EPUB, the plugin shows it as designed, without aski
 - **Original files are not changed.** Neither the EPUB nor KOReader's own code is modified.
 - Pages are drawn at your screen's resolution, so you can zoom in and text stays sharp. They are drawn in colour on colour screens and in greyscale otherwise.
 - Your reading position is kept with the book, like for any other book.
+- **Text works like in a PDF.** Long-press to select text, highlight it, add notes, look words up in the dictionary or Wikipedia, and search the whole book. Read-along picture books draw their words into the pictures and lay invisible text over them: that invisible text is what you select, and it is never drawn, so words aren't doubled.
+- **Table of contents**, from the book's own (EPUB 3 navigation or EPUB 2 NCX).
+- **Two-page spreads** when the device is held sideways: pages are paired as the book says (left and right pages, right-to-left books included), the cover is shown alone, and page turns go spread by spread. Highlights stay on their page when you turn the device back. To show spreads always or never for a book: Tools → More tools → Fixed-layout books → Two-page spreads.
+- **Languages and scripts:** Arabic, Hebrew and other right-to-left text, Indic scripts (Devanagari, Bengali...), Chinese, Japanese and Korean, including vertical Japanese text. Letters are joined and shaped by KOReader's text engine (HarfBuzz), words in mixed-direction lines are put in the right order, and characters a book's font lacks are drawn with KOReader's fallback fonts. Text selection follows the reading direction. The book's language is passed on to KOReader, for dictionary lookups.
+- **Bottom settings bar** with the options that make sense for designed pages: rotation, fit (full page, width, height), zoom, page or continuous view, contrast and colour saturation, dithering. A book opens fitted to the whole page, one page at a time, the first time; after that your choices are kept for that book.
 
 ## Install
 
@@ -64,9 +69,12 @@ This version was tested with KOReader v2026.07.1. It needs the `ffi/archiver` mo
 
 ## Limitations
 
-- Pages are images, so you can't select, search or look up text in a dictionary.
-- There is no table of contents in the page view.
-- The bottom settings bar (contrast, page crop, reflow) isn't available in the page view: those options need KOReader's PDF engine.
+- Reflow, font size, page crop and OCR aren't in the settings bar: they need KOReader's PDF engine. For a reflowed view, use the menu (Tools → More tools → Fixed-layout books).
+- Links inside the book can't be tapped.
+- When a book's fonts can't be used (obfuscated fonts are replaced with KOReader's own), selection boxes can be slightly wider or narrower than the words in the picture.
 - Rotation is only supported in multiples of 90°.
 - SVG image files, text in SVG, CSS borders, filters and blend modes are not drawn.
-- Text is shaped glyph by glyph with basic kerning. This is fine for Latin scripts, but complex scripts such as Arabic or Indic need proper shaping, which this plugin doesn't do.
+- Right-to-left text is ordered word by word: a single word mixing directions (such as "ב-Kobo") is ordered within itself by the text engine, but full Unicode bidi rules for numbers next to punctuation are simplified.
+- In vertical text, Latin words are turned sideways; pictures inside vertical lines and `text-combine-upright` (horizontal digits in a vertical line) are not supported.
+- Thai, Lao and Khmer lines are only broken at spaces.
+- Highlights on right-to-left lines are drawn over the selected words, but when a selection spans several lines its boxes cover whole words, not exact character ranges.
