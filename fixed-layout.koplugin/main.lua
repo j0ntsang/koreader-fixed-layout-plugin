@@ -39,6 +39,7 @@ local T = ffiutil.template
 
 local FxlDocument = require("fxl_document")
 local Renderer = require("fxl_render")
+local Split = require("fxl_split")
 
 local SETTINGS_KEY = "fixed_layout"
 -- Set (and flushed to disk) while a book is shown as designed; still set at
@@ -198,12 +199,26 @@ function FixedLayout:init()
             if not ok then logger.err("fixed-layout: cannot set up the settings bar:", err) end
         end
         self.ui.document.spread_mode = self.ui.doc_settings:readSetting(SPREADS_KEY) or "auto"
+        local ok_split, split_err = pcall(self.moveSavedPositions, self)
+        if not ok_split then logger.err("fixed-layout: cannot move saved positions to split pages:", split_err) end
         local ok, err = pcall(self.showSpreadHighlights, self)
         if not ok then logger.err("fixed-layout: cannot set up highlights in spreads:", err) end
     end
 
     if self.ui.menu then
         self.ui.menu:registerToMainMenu(self)
+    end
+end
+
+--- Saved page numbers and positions follow the pages shown: when the book
+-- was last read with pages split differently, move them to the pages shown
+-- now. Done before KOReader reads them (plugins start first).
+function FixedLayout:moveSavedPositions()
+    local doc_settings, document = self.ui.doc_settings, self.ui.document
+    local saved = doc_settings:readSetting(Split.SAVED_SETTING) or "off"
+    if saved ~= document.split_mode then
+        document:moveSavedPositions(doc_settings, Split.MODES[saved] and saved or "off")
+        doc_settings:saveSetting(Split.SAVED_SETTING, document.split_mode)
     end
 end
 
@@ -246,6 +261,13 @@ function FixedLayout:setSpreadMode(mode)
     self.ui.document.spread_mode = mode
     self.ui.document:resetShownPages()
     -- Reopen at the same page, so every view module picks up the new page size.
+    self.ui:reloadDocument(nil, true)
+end
+
+--- The page count changes: reopen the book, which reads the setting (and
+-- moves saved positions, see moveSavedPositions).
+function FixedLayout:setSplitMode(mode)
+    self.ui.doc_settings:saveSetting(Split.SETTING, mode)
     self.ui:reloadDocument(nil, true)
 end
 
@@ -378,6 +400,21 @@ function FixedLayout:addToMainMenu(menu_items)
                 text = _("Show this book reflowed"),
                 enabled_func = function() return self:isShowingAsDesigned() end,
                 callback = guard("menu reflow", function() self:openReflowed(self.ui.document.file) end),
+            },
+            {
+                text = _("Split pages that hold two pages"),
+                help_text = _("Some books put both pages of a spread in one wide page. Such pages are found when the book opens, and each half is shown as a page of its own; in two-page view the halves are shown side by side again. Untick to show the wide pages as they are."),
+                enabled_func = function()
+                    return self:isShowingAsDesigned() and self.ui.document:hasHalvedPages()
+                end,
+                checked_func = function()
+                    return self:isShowingAsDesigned() and self.ui.document.split_mode ~= "off"
+                        and self.ui.document:hasHalvedPages()
+                end,
+                callback = guard("split", function()
+                    if not self:isShowingAsDesigned() then return end
+                    self:setSplitMode(self.ui.document.split_mode == "off" and "auto" or "off")
+                end),
             },
             {
                 text = _("Two-page spreads"),

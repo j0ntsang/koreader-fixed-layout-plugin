@@ -26,6 +26,7 @@ local md5 = require("ffi/sha2").md5
 local ffi = require("ffi")
 
 local Renderer = require("fxl_render")
+local Split = require("fxl_split")
 local Spreads = require("fxl_spreads")
 local Text = require("fxl_text")
 
@@ -166,6 +167,19 @@ function FxlDocument.getWorkDir(file)
     return string.format("%s/work-%s", cache_dir, md5(file):sub(1, 12))
 end
 
+--- The book's choice of splitting pages that hold two pages (see
+-- fxl_split.lua). Read from its settings file here, as the page count
+-- depends on it and KOReader reads that before plugins start.
+local function readSplitMode(file)
+    local ok, mode = pcall(function()
+        local DocSettings = require("docsettings")
+        if not DocSettings:hasSidecarFile(file) then return end
+        return DocSettings:open(file):readSetting(Split.SETTING)
+    end)
+    if not ok then logger.warn("fixed-layout: cannot read split setting:", mode) end
+    return ok and Split.MODES[mode] and mode or Split.DEFAULT_MODE
+end
+
 --- Remember that a book could not be shown as designed, so main.lua opens
 -- it reflowed next time instead of failing again.
 local function markFailed(file)
@@ -188,6 +202,8 @@ function FxlDocument:init()
     local ok, init_err = pcall(function()
         self.work_dir = work_dir
         FxlDocument.open_work_dirs[work_dir] = true
+        self.split_mode = readSplitMode(self.file)
+        renderer = Split.wrap(renderer, self.split_mode, self:isRtl(renderer))
         self._document = setmetatable({ renderer = renderer, doc = self }, Engine)
         self.renderer = renderer
         self.page_dims = {}
@@ -207,6 +223,57 @@ function FxlDocument:init()
         markFailed(self.file)
         error(init_err)
     end
+end
+
+function FxlDocument:isRtl(renderer)
+    return (renderer or self.renderer).info.page_progression == "rtl"
+end
+
+--- Saved page numbers and positions (KOReader's last page, highlights,
+-- bookmarks) follow the pages shown, which splitting changes: move those
+-- saved in mode `from` to the pages shown now.
+function FxlDocument:moveSavedPositions(doc_settings, from)
+    local source = self.renderer.source or self.renderer
+    local rtl = self:isRtl()
+    local old = Split.layout(source, from, rtl)
+    local new = Split.layout(source, self.split_mode, rtl)
+    if Split.isIdentity(old) and Split.isIdentity(new) then return end
+    local function movePage(page)
+        if type(page) ~= "number" then return page end
+        return (Split.fromSource(new, (Split.toSource(old, page))))
+    end
+    local function movePos(pos)
+        if type(pos) ~= "table" or type(pos.page) ~= "number" then return pos end
+        local src, x = Split.toSource(old, pos.page, pos.x)
+        local moved = {}
+        for k, v in pairs(pos) do moved[k] = v end
+        moved.page, moved.x = Split.fromSource(new, src, x)
+        return moved
+    end
+    local last_page = doc_settings:readSetting("last_page")
+    if last_page then doc_settings:saveSetting("last_page", movePage(last_page)) end
+    local annotations = doc_settings:readSetting("annotations")
+    for _, item in ipairs(type(annotations) == "table" and annotations or {}) do
+        if type(item.pos0) == "table" and type(item.pos1) == "table" then
+            item.pos0, item.pos1 = movePos(item.pos0), movePos(item.pos1)
+            if (item.pos0.page or 0) > (item.pos1.page or 0) then
+                item.pos0, item.pos1 = item.pos1, item.pos0
+            end
+            item.page = item.pos0.page or movePage(item.page)
+        else
+            item.page = movePage(item.page)
+        end
+        if type(item.pageno) == "number" then item.pageno = item.page end
+    end
+end
+
+--- Has the book pages made of two halves (whether shown split or not)?
+function FxlDocument:hasHalvedPages()
+    if self.has_halved_pages == nil then
+        local source = self.renderer.source or self.renderer
+        self.has_halved_pages = not Split.isIdentity(Split.layout(source, "auto", self:isRtl()))
+    end
+    return self.has_halved_pages
 end
 
 function FxlDocument:close()
@@ -293,8 +360,7 @@ end
 function FxlDocument:getSpread(pageno)
     if not self:isSpreadView() then return end
     if not self.spreads then
-        local info = self.renderer.info
-        self.spreads, self.spread_of = Spreads.build(info.spine, info.page_progression == "rtl")
+        self.spreads, self.spread_of = Spreads.build(self.renderer.info.spine, self:isRtl())
     end
     return self.spread_of[pageno]
 end
@@ -661,13 +727,13 @@ end
 function FxlDocument:getFullPageHash(pageno, ...)
     local spread = self:getSpread(pageno)
     local shown = spread and spread.right and spread.first or pageno
-    return "fxl" .. RENDER_VERSION .. "|" .. self:pageKey(pageno) .. "|" .. Document.getFullPageHash(self, shown, ...)
+    return "fxl" .. RENDER_VERSION .. self.split_mode .. "|" .. self:pageKey(pageno) .. "|" .. Document.getFullPageHash(self, shown, ...)
 end
 
 function FxlDocument:getPagePartHash(pageno, ...)
     local spread = self:getSpread(pageno)
     local shown = spread and spread.right and spread.first or pageno
-    return "fxl" .. RENDER_VERSION .. "|" .. self:pageKey(pageno) .. "|" .. Document.getPagePartHash(self, shown, ...)
+    return "fxl" .. RENDER_VERSION .. self.split_mode .. "|" .. self:pageKey(pageno) .. "|" .. Document.getPagePartHash(self, shown, ...)
 end
 
 -- Rendered pages stay in memory only: KOReader would otherwise save the
