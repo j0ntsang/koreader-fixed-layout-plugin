@@ -145,12 +145,14 @@ local function setPageViewDefaults(doc_settings)
 end
 
 --- Route fixed-layout EPUBs to FxlDocument whenever KOReader opens a book
--- without a specific engine (file browser, history, collections, links...).
+-- with the engine it picks by itself (file browser, history, collections,
+-- links...): the file browser passes that engine along, so only an engine
+-- the user chose ("Open with…", a file association) is left as it is.
 local function interceptShowReader()
     local ReaderUI = require("apps/reader/readerui")
     local showReader = ReaderUI.showReader
     ReaderUI.showReader = function(reader_ui, file, provider, seamless, is_provider_forced, after_open_callback)
-        if provider == nil then
+        if provider == nil or not is_provider_forced then
             local ok, err = xpcall(function()
                 if decide(file) == "designed" then
                     local doc_settings = DocSettings:open(file)
